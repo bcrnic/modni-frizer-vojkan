@@ -1,32 +1,66 @@
 name: Supabase Keep-Alive
 
-# Pinga Supabase REST API svaki dan da se baza ne pauzira na free planu
-# (Supabase pauzira projekte posle 7 dana slabe aktivnosti).
+# Drži Supabase bazu budnom na free planu.
+# Supabase pauzira projekat kad u poslednjih 7 dana nema "dovoljno" upita ka bazi.
+# Jedan ping dnevno nije bio dovoljan: Supabase je slao upozorenje (10. nov,
+# 27. nov, 15. dec) i jednom pauzirao projekat (11. nov) iako je ping svaki dan
+# vraćao 200. Supabase piše da je obično dovoljno "nekoliko upita dnevno",
+# zato sada šaljemo više stvarnih upita, više puta dnevno.
+#
 # GitHub Actions cron koristi UTC vreme i zakazana pokretanja često kasne.
 # Napomena: u javnom repou GitHub sam isključi zakazane workflow-e posle
 # 60 dana bez commita - tada ga treba ponovo uključiti u Actions tabu.
 on:
   schedule:
-    - cron: "0 8 * * *"     # Svaki dan u 08:00 UTC (09:00 ili 10:00 po našem vremenu)
+    - cron: "23 */4 * * *"   # Na svaka 4 sata (6 puta dnevno)
   workflow_dispatch:         # Može se pokrenuti ručno iz GitHub UI
 
 jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping Supabase REST API
+      - name: Ping Supabase
         env:
+          SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.VITE_SUPABASE_PUBLISHABLE_KEY || secrets.VITE_SUPABASE_ANON_KEY }}
         run: |
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-            "${{ secrets.VITE_SUPABASE_URL }}/rest/v1/salon_holidays?select=id&limit=1" \
-            -H "apikey: $SUPABASE_KEY" \
-            -H "Authorization: Bearer $SUPABASE_KEY")
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
+            echo "::error::Nedostaje secret VITE_SUPABASE_URL ili VITE_SUPABASE_PUBLISHABLE_KEY"
+            exit 1
+          fi
 
-          echo "Supabase ping status: $STATUS"
+          FAILED=0
 
-          if [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 400 ]; then
-            echo "::error::Supabase ping failed with HTTP $STATUS"
+          check() {
+            NAME="$1"; shift
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+              --retry 3 --retry-delay 10 --max-time 30 \
+              -H "apikey: $SUPABASE_KEY" \
+              -H "Authorization: Bearer $SUPABASE_KEY" \
+              "$@")
+            echo "$NAME: HTTP $STATUS"
+            if [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 400 ]; then
+              echo "::error::$NAME nije uspeo (HTTP $STATUS)"
+              FAILED=1
+            fi
+          }
+
+          # Isti upiti koje sajt šalje kad posetilac otvori zakazivanje.
+          SLOT=$(date -u -d "+1 day" +%Y-%m-%dT10:00:00Z)
+
+          for i in 1 2 3; do
+            check "Neradni dani ($i)" \
+              "$SUPABASE_URL/rest/v1/salon_holidays?select=id&limit=1"
+
+            check "Slobodni termini ($i)" \
+              -X POST "$SUPABASE_URL/rest/v1/rpc/get_slots_availability" \
+              -H "Content-Type: application/json" \
+              -d "{\"p_starts\":[\"$SLOT\"],\"p_duration_minutes\":60}"
+
+            sleep 5
+          done
+
+          if [ "$FAILED" -ne 0 ]; then
             exit 1
           fi
 
